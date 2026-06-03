@@ -3,9 +3,13 @@
 
 #include "PID.h"
 
+// By using templates, we completely avoid the "does not name a type" compiler errors
+// because the compiler resolves the types in the main .ino file.
+template <typename MotorType, typename EncoderType>
 struct MotorUnit {
-  DRV8251* motor;
-  EncoderPCNT* encoder;
+  
+  MotorType* motor;
+  EncoderType* encoder;
   
   PID pos_pid; // Outer loop: Target Position -> Target Velocity
   PID vel_pid; // Inner loop: Target Velocity -> PWM
@@ -18,7 +22,7 @@ struct MotorUnit {
   float linear_position_m   = 0.0f; // State variable x
   float linear_velocity_ms  = 0.0f; // State variable x_dot
 
-  MotorUnit(DRV8251* m, EncoderPCNT* e, PID p_pid, PID v_pid)
+  MotorUnit(MotorType* m, EncoderType* e, PID p_pid, PID v_pid)
     : motor(m), encoder(e), pos_pid(p_pid), vel_pid(v_pid) {}
 
   void begin() {
@@ -36,4 +40,5 @@ struct MotorUnit {
     motor->setSpeed(pwm);
   }
 };
+
 #endif
