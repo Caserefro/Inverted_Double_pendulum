@@ -1,291 +1,548 @@
 #include "DOUBLE_PENDULUM.h"
 
+// ================================================================ 
+// GLOBAL INSTANTIATIONS
+// ================================================================
+SystemState sysState;
+
+MT6816 angleSensor(Config::Pins::MT6816_CS, SPI);
+BTS7960 motor(Config::Pins::MOTOR_RPWM, Config::Pins::MOTOR_LPWM, Config::Pins::MOTOR_RPWM_CH, Config::Pins::MOTOR_LPWM_CH);
+EncoderPCNT encM(PCNT_UNIT_0, (gpio_num_t)Config::Pins::ENCODER_A, (gpio_num_t)Config::Pins::ENCODER_B);
+
+// The pos_pid and vel_pid arguments are currently kept for the homing routine.
+MotorUnit<BTS7960, EncoderPCNT> unitM(
+    &motor, 
+    &encM,
+    PID(2.0f, 0.0f, 0.0f, 1.0f, 2.0f),         // pos_pid
+    PID(200.0f, 0.0f, 0.0f, 255.0f, 255.0f)    // vel_pid
+);
+
+TaskHandle_t PhysicsTaskHandle = NULL;
+QueueHandle_t telemetryQueue;
+
+char cmd[16];
+float arg1 = 0, arg2 = 0, arg3 = 0, arg4 = 0;
+
 void IRAM_ATTR isrA() {
-  flagA = true;
+  sysState.flagA = true;
 }
 
 void setup() {
-  Serial.begin(115200);
+  Serial.begin(1000000);
   delay(1000);
   Serial.println("\n=== Double Pendulum Sensor Merge ===");
 
-  // 1. Initialize I2C (MT6701)
-  Wire.begin(I2C_SDA_PIN, I2C_SCL_PIN);
-  Wire.setClock(1000000);  // 1 MHz fast polling
-  pendulumArm2.begin();
-  Serial.println("✓ MT6701 I2C Initialized");
-
-  // 2. Initialize SPI Bus (Shared by MT6816 and IMU)
-  // We pass -1 for CS because the libraries handle their own CS pins
-  SPI.begin(SPI_SCK_PIN, SPI_MISO_PIN, SPI_MOSI_PIN, -1);
+  SPI.begin(Config::Pins::SPI_SCK, Config::Pins::SPI_MISO, Config::Pins::SPI_MOSI, 9);
   Serial.println("✓ Shared SPI Bus Initialized");
 
-  // 3. Initialize MT6816 SPI Encoder
   angleSensor.begin();
   Serial.println("✓ MT6816 SPI Initialized");
 
-  // 4. Initialize ICM45686 IMU
-  // Set IMU specific SPI settings before begin()
-  SPI.setFrequency(SPI_CLOCK_HZ);
-  SPI.setDataMode(SPI_MODE0);
-  SPI.setBitOrder(MSBFIRST);
-
-  int ret = IMU.begin();
-  if (ret != 0) {
-    Serial.print("ERROR: IMU initialization failed, code: ");
-    Serial.println(ret);
-    while (1) delay(1000);
-  }
-
-  IMU.startAccel(SAMPLE_RATE_HZ, ACCEL_RANGE_G);
-  IMU.startGyro(SAMPLE_RATE_HZ, GYRO_RANGE_DPS);
-  Serial.println("✓ ICM45686 IMU Initialized");
-
-
-  gpio_set_direction((gpio_num_t)PROBE_PIN_ALL_TICKS, GPIO_MODE_OUTPUT);
-  gpio_set_direction((gpio_num_t)PROBE_PIN_HEAVY_TICK, GPIO_MODE_OUTPUT);
-  gpio_set_level((gpio_num_t)PROBE_PIN_ALL_TICKS, 0);
-  gpio_set_level((gpio_num_t)PROBE_PIN_HEAVY_TICK, 0);
-
-  xTaskCreatePinnedToCore(
-    PhysicsTask,         // Task function
-    "PhysicsTask",       // Name
-    8192,                // Stack size (adjust if using complex LQR libraries)
-    NULL,                // Parameters
-    24,                  // Priority
-    &PhysicsTaskHandle,  // Handle
-    1                    // Core 1
-  );
-  xTaskCreatePinnedToCore(SerialTask, "SerialTask", 4096, NULL, 1, NULL, 0);
   motor.begin();
   encM.begin();
 
-  pinMode(HOME_SWITCH_PIN, INPUT_PULLUP);
-  attachInterrupt(digitalPinToInterrupt(HOME_SWITCH_PIN), isrA, FALLING);
-
+  pinMode(Config::Pins::HOME_SWITCH, INPUT_PULLDOWN);
+  attachInterrupt(digitalPinToInterrupt(Config::Pins::HOME_SWITCH), isrA, FALLING);
+  
+  telemetryQueue = xQueueCreate(1, sizeof(TelemetryPacket));
+  
+  xTaskCreatePinnedToCore(SerialTask, "SerialTask", 4096, NULL, 10, NULL, 0);
+  xTaskCreatePinnedToCore(PhysicsTask, "PhysicsTask", 8192, NULL, 24, &PhysicsTaskHandle, 1);
 }
 
 void loop() {
-  // Core 0 stays free for Telemetry, Serial, and background tasks
-  vTaskDelay(pdMS_TO_TICKS(1000));
+  vTaskDelay(portMAX_DELAY);  // suspend forever instead of delete
 }
 
-// ---------------------------------------------------------
+// ================================================================
 // CORE 1: HARD REAL-TIME PHYSICS TASK (4000 Hz)
-// ---------------------------------------------------------
+// ================================================================
 void PhysicsTask(void *pvParameters) {
-  const int64_t interval_us = 250;  // 4000 Hz
+  const int64_t interval_us = 250;  // 4000 Hz outer loop
   int64_t next_tick = esp_timer_get_time() + interval_us;
 
   uint8_t oversample_tick = 0;
   float sum_arm1 = 0;
-  float sum_arm2 = 0;
 
-  // State tracking variables
+  // --- ANGULAR VELOCITY FILTER ---
+  static float filtered_arm1_vel = 0.0f;
+  static float arm1_angular_velocity = 0.0f;  // declared here so catch can zero it
+
+  // --- STATE TRACKING ---
   static int32_t prev_ticks = 0;
-  float target_cart_position_m = 0.0f;  // Derived from LQR
+  static float prev_arm1_angle = 0.0f;
 
   for (;;) {
-    while (esp_timer_get_time() < next_tick) { /* Busy wait for precision */
+    while (esp_timer_get_time() < next_tick) {
     }
     next_tick += interval_us;
 
-    gpio_set_level((gpio_num_t)PROBE_PIN_ALL_TICKS, 1);
-
-    // 1. FAST READ ANGLES (~75 µs)
+    // 1. FAST READ (4000 Hz)
     sum_arm1 += angleSensor.readAngleDegrees();
-    sum_arm2 += pendulumArm2.readAngleDegrees();
 
-    // 2. THE HEAVY TICK (1000 Hz)
+    // 2. CONTROL TICK (1000 Hz)
     if (oversample_tick == 0) {
-      if (current_mode == MODE_IDLE) {
-          // ---------------------------------------------------------
-          // IDLE STATE: Coast / Stop
-          // ---------------------------------------------------------
+      // --- D. STATE MACHINE & DIRECT PWM OUTPUT ---
+      float pwm_output = 0.0f;
+      float debug_control = 0.0f;
+      
+      // NEW: Variables to catch the individual terms
+      float debug_term_theta = 0.0f;
+      float debug_term_w = 0.0f;
+      float debug_term_x = 0.0f;
+      float debug_term_v = 0.0f;
+      float debug_term_integral = 0.0f;
+      
+      // --- A. LIMIT SWITCH E-STOP ---
+      bool was_homing = false;
+      if (sysState.flagA) {
+        // Do NOT reset ticks or position here! That ruins calibration.
+        // Just stop the cart.
+        unitM.linear_velocity_ms = 0.0f;
+        unitM.filtered_velocity = 0.0f;
+        sysState.target_cart_position_m = unitM.linear_position_m;
+        
+        was_homing = (sysState.current_mode == MODE_HOMING);
+        sysState.flagA = false;
+
+        if (sysState.current_mode == MODE_ACTIVE) {
+          sysState.current_mode = MODE_IDLE;
           unitM.setSpeed(0);
-          unitM.pos_pid.reset();
-          unitM.vel_pid.reset();
-      } 
-      else if (current_mode == MODE_HOMING) {
-          // ---------------------------------------------------------
-          // HOMING STATE: Seek Switch -> Go to Center -> Set as 0
-          // ---------------------------------------------------------
-          if (homing_stage == 0) {
-              // STAGE 0: Seek right using only the Velocity PID
-              // (Assuming positive velocity moves towards the limit switch)
-              float pwm_output = unitM.vel_pid.compute(HOMING_SPEED_MS, unitM.linear_velocity_ms, DT);
-              unitM.setSpeed((int)pwm_output);
-
-              if (flagA) { // Switch triggered by interrupt!
-                  unitM.accumulated_ticks = 0;   // This right edge is temporarily 0
-                  prev_ticks = 0;
-                  unitM.linear_position_m = 0.0f;
-                  
-                  // Set the target to move left to the center of the track
-                  target_cart_position_m = -CENTER_OFFSET_M; 
-                  
-                  flagA = false;
-                  homing_stage = 1;
-                  Serial.println(">> SWITCH HIT! Moving to center...");
-              }
-          } 
-          else if (homing_stage == 1) {
-              // STAGE 1: Use Cascaded PID to drive to the center offset
-              float target_vel = unitM.pos_pid.compute(target_cart_position_m, unitM.linear_position_m, DT);
-              float pwm_out = unitM.vel_pid.compute(target_vel, unitM.linear_velocity_ms, DT);
-              unitM.setSpeed((int)pwm_out);
-
-              // Check if we have arrived at the center (within 2mm) AND have stopped moving
-              if (abs(unitM.linear_position_m - target_cart_position_m) < 0.002f && 
-                  abs(unitM.linear_velocity_ms) < 0.01f) {
-                  
-                  // We are perfectly in the middle. Redefine this spot as the absolute 0.0m!
-                  unitM.accumulated_ticks = 0;
-                  prev_ticks = 0;
-                  unitM.linear_position_m = 0.0f;
-                  target_cart_position_m = 0.0f;
-                  
-                  unitM.pos_pid.reset();
-                  unitM.vel_pid.reset();
-                  unitM.setSpeed(0);
-
-                  current_mode = MODE_IDLE; // or MODE_ACTIVE if you want it to instantly balance
-                  Serial.println(">> HOMING COMPLETE! System zeroed at center.");
-              }
-          }
+          Serial.println(">> E-STOP: LIMIT SWITCH HIT!");
+        }
       }
-      gpio_set_level((gpio_num_t)PROBE_PIN_HEAVY_TICK, 1);
 
-      // --- A. HOMING INTERRUPT CHECK ---
-      if (flagA) {
+      // --- B. SENSOR PROCESSING ---
+      float raw_arm1 = sum_arm1 / 4.0f;
+
+      if (sysState.request_zero) {
+        sysState.arm1_offset_deg = raw_arm1;
+        filtered_arm1_vel = 0.0f;
+        arm1_angular_velocity = 0.0f;
+        prev_arm1_angle = 0.0f;
+
+        // Reset everything on the thread that actually uses it
         unitM.accumulated_ticks = 0;
-        prev_ticks = 0;
-        unitM.pos_pid.reset();
-        unitM.vel_pid.reset();
-        target_cart_position_m = 0.0f;  // Reset setpoint to 0
-        flagA = false;
+        prev_ticks = 0;  // IMPORTANT: Reset prev_ticks too!
+        unitM.linear_position_m = 0.0f;
+        unitM.linear_velocity_ms = 0.0f;
+        unitM.filtered_velocity = 0.0f;
+
+        sysState.request_zero = false;
       }
 
-      // --- B. COMPUTE SENSOR STATES ---
-      float clean_arm1 = sum_arm1 / 4.0;
-      float clean_arm2 = sum_arm2 / 4.0;
+      float clean_arm1 = raw_arm1 - sysState.arm1_offset_deg;
 
-      inv_imu_sensor_data_t imu_data;
-      IMU.getDataFromRegisters(imu_data);
+      while (clean_arm1 > 180.0f) clean_arm1 -= 360.0f;
+      while (clean_arm1 <= -180.0f) clean_arm1 += 360.0f;
 
-      // --- C. PULLEY KINEMATICS & FILTERING ---
+      // Filtered angular velocity — raw finite-diff at 1 kHz is unusable
+      float delta_angle = clean_arm1 - prev_arm1_angle;
+
+      // Wrap-safe derivative
+      while (delta_angle > 180.0f) delta_angle -= 360.0f;
+      while (delta_angle <= -180.0f) delta_angle += 360.0f;
+
+      float raw_arm1_vel = delta_angle / Config::Hardware::DT;
+      prev_arm1_angle = clean_arm1;
+      filtered_arm1_vel = Config::StateMachine::AlphaVel * raw_arm1_vel + (1.0f - Config::StateMachine::AlphaVel) * filtered_arm1_vel;
+      arm1_angular_velocity = filtered_arm1_vel;
+
+      // --- C. CART KINEMATICS ---
       unitM.supervisorTick();
       int32_t current_ticks = unitM.accumulated_ticks;
       int32_t delta_ticks = current_ticks - prev_ticks;
       prev_ticks = current_ticks;
 
-      // Convert ticks to meters and meters/second
-      unitM.linear_position_m = (current_ticks / TICKS_PER_REV) * (2.0f * PI * PULLEY_RADIUS_M);
-      float raw_vel_ms = (delta_ticks / TICKS_PER_REV) * (2.0f * PI * PULLEY_RADIUS_M) / DT;
-
-      // Low-pass filter the velocity to remove tick-jitter
+      unitM.linear_position_m = (current_ticks / Config::Hardware::TICKS_PER_PULLEY_REV) * Config::Hardware::METERS_PER_REV;
+      float raw_vel_ms = (delta_ticks / Config::Hardware::TICKS_PER_PULLEY_REV) * Config::Hardware::METERS_PER_REV / Config::Hardware::DT;
       unitM.filtered_velocity = (unitM.alpha * raw_vel_ms) + ((1.0f - unitM.alpha) * unitM.filtered_velocity);
       unitM.linear_velocity_ms = unitM.filtered_velocity;
 
-      // --- D. LQR MATH ---
-      // Your state vector: x = [linear_pos, linear_vel, arm1_angle, arm1_vel, arm2_angle, arm2_vel]^T
-      // Calculate u = -Kx here.
-      // For cascaded control, 'u' typically manipulates the target position of the cart.
+      // --- D. STATE MACHINE & DIRECT PWM OUTPUT ---
+      float debug_pos_error = clean_arm1;
 
-      // Example placeholder: Keep the cart at 0 meters for now while we build the LQR
-      // target_cart_position_m = compute_lqr(clean_arm1, clean_arm2, ...);
+      // INTEGRATOR VARIABLES (To kill the steady-state drift)
+      static float x_integral = 0.0f;
 
-      // --- E. CASCADED DOUBLE PID ---
-      // 1. Position PID (Input: Meters, Output: Target Velocity in m/s)
-      float target_velocity_ms = unitM.pos_pid.compute(target_cart_position_m, unitM.linear_position_m, DT);
+      if (sysState.current_mode == MODE_IDLE) {
+        pwm_output = 0.0f;  // Let the slew limiter handle deceleration safely
+        filtered_arm1_vel = 0.0f;
+        arm1_angular_velocity = 0.0f;
+        sysState.pen_state = STATE_SWINGUP;
+        x_integral = 0.0f;
 
-      // 2. Velocity PID (Input: m/s, Output: PWM Duty Cycle -255 to 255)
-      float pwm_output = unitM.vel_pid.compute(target_velocity_ms, unitM.linear_velocity_ms, DT);
+      } else if (sysState.current_mode == MODE_HOMING) {
+        if (sysState.homing_stage == 0) {
+          pwm_output = -120.0f; // Drive LEFT towards switch
+          // If the limit switch is pressed (or the E-STOP interrupt just caught it)
+          if (digitalRead(Config::Pins::HOME_SWITCH) == HIGH || was_homing) {
+            sysState.homing_stage = 1;
+            
+            // Limit switch hit! Set our absolute position so that center will be x=0
+            int32_t ticks_offset = (Config::StateMachine::CENTER_OFFSET_M / Config::Hardware::METERS_PER_REV) * Config::Hardware::TICKS_PER_PULLEY_REV;
+            unitM.accumulated_ticks = -ticks_offset;
+            unitM.linear_position_m = -Config::StateMachine::CENTER_OFFSET_M;
+            
+            sysState.current_mode = MODE_RETURN;
+            Serial.println(">> Switch hit! Position calibrated. Returning to Center (0.0).");
+          }
+        }
 
-      if (system_running) {
-        unitM.setSpeed((int)pwm_output);
-      } else {
-        unitM.setSpeed(0);
-        unitM.pos_pid.reset();
-        unitM.vel_pid.reset();
+      } else if (sysState.current_mode == MODE_RETURN) {
+        float x = unitM.linear_position_m;
+        float v = unitM.linear_velocity_ms;
+
+        // Stop condition (within 10mm and nearly stopped)
+        if (fabsf(x) < 0.010f && fabsf(v) < 0.02f) {
+          sysState.current_mode = MODE_ACTIVE;
+          pwm_output = 0.0f;
+          Serial.println(">> Arrived at Zero. Auto-switching to MODE: ACTIVE");
+        } else {
+          // Centering PID to push through stiction
+          static float return_i_term = 0.0f;
+          return_i_term += -x * Config::Hardware::DT * 500.0f;
+          return_i_term = constrain(return_i_term, -80.0f, 80.0f); // Anti-windup
+          
+          float p_term = -1200.0f * x;
+          float d_term = -150.0f * v;
+          debug_control = p_term + d_term + return_i_term;
+          debug_control = constrain(debug_control, -200.0f, 200.0f);
+
+          // Stiction for Return Mode (Must push in the direction of intended/actual motion)
+          float stiction_sign = 0.0f;
+          if (fabsf(v) < 0.02f) {
+            if (debug_control > 5.0f) stiction_sign = 1.0f;
+            else if (debug_control < -5.0f) stiction_sign = -1.0f;
+          } else {
+            stiction_sign = (v > 0.0f) ? 1.0f : -1.0f;
+          }
+
+          pwm_output = debug_control + (Config::MotorModel::A_ff * v) + (Config::MotorModel::C_ff * stiction_sign);
+        }
+
+      } else if (sysState.current_mode == MODE_ACTIVE) {
+        if (sysState.test.trigger) {
+          sysState.test.end_time_us = esp_timer_get_time() + (int64_t)sysState.test.duration_ms * 1000LL;
+          sysState.test.active = true;
+          sysState.test.trigger = false;
+        }
+
+        if (sysState.test.active) {
+          if (esp_timer_get_time() < sysState.test.end_time_us) {
+            pwm_output = sysState.test.target_vel;  // raw PWM bypass
+          } else {
+            sysState.test.active = false;
+            sysState.current_mode = MODE_IDLE;
+            pwm_output = 0.0f;
+            sysState.test.notify_complete = true;
+          }
+        } else {
+
+          // 0. ANGLE ERROR
+          const float TARGET_ANGLE_DEG = 180.0f;
+          float angle_error = clean_arm1 - TARGET_ANGLE_DEG;
+          while (angle_error > 180.0f) angle_error -= 360.0f;
+          while (angle_error <= -180.0f) angle_error += 360.0f;
+
+          float theta = angle_error * DEG_TO_RAD;
+          float w = arm1_angular_velocity * DEG_TO_RAD;
+          float x = unitM.linear_position_m;
+          float v = unitM.linear_velocity_ms;
+
+          // 1. STATE TRANSITIONS
+          if (sysState.pen_state == STATE_SWINGUP) {
+            if (fabsf(angle_error) < Config::StateMachine::CatchAngleDeg && fabsf(arm1_angular_velocity) < Config::StateMachine::MaxCatchVelDegs) {
+              sysState.pen_state = STATE_BALANCE;
+              arm1_angular_velocity = 0.0f;
+              filtered_arm1_vel = 0.0f;
+              x_integral = 0.0f;  // Reset integrator on catch
+            }
+          } else if (sysState.pen_state == STATE_BALANCE) {
+            if (fabsf(angle_error) > Config::StateMachine::DropAngleDeg) {
+              sysState.pen_state = STATE_SWINGUP;
+              x_integral = 0.0f;  // Reset integrator on drop
+            }
+          }
+
+          // 2. STATE EXECUTION
+          if (sysState.pen_state == STATE_SWINGUP) {
+            static enum { SWING_LOW, SWING_HIGH, SWING_UNCERTAIN } swingState = SWING_UNCERTAIN;
+            static float currentSwingPeak = 0.0f;
+            static float lastPeakAngle = 0.0f;
+            
+            if (sysState.auto_swingup_enabled) {
+              // 1. Zero Crossing Detection
+              if (fabsf(clean_arm1) > currentSwingPeak) currentSwingPeak = fabsf(clean_arm1);
+
+              bool crossed = false;
+              if (swingState != SWING_HIGH && clean_arm1 > 5.0f) {
+                  swingState = SWING_HIGH;
+                  crossed = true;
+              } else if (swingState != SWING_LOW && clean_arm1 < -5.0f) {
+                  swingState = SWING_LOW;
+                  crossed = true;
+              }
+
+              if (crossed) {
+                  lastPeakAngle = currentSwingPeak;
+                  currentSwingPeak = 0.0f;
+              }
+
+              // 2. Phase-Lead Pump Logic
+              float lookAhead = clean_arm1 + (filtered_arm1_vel * 0.15f);
+              float pump_scale = 1.0f;
+              
+              // Smoothly ramp down the pump strength as we approach the top
+              if (lastPeakAngle > 120.0f) {
+                  pump_scale = (175.0f - lastPeakAngle) / 55.0f;
+                  pump_scale = constrain(pump_scale, 0.0f, 1.0f);
+              }
+
+              float pump = 0.0f;
+              if (lookAhead > 0) {
+                  pump = Config::LQR::PumpK * pump_scale; // Push Left -> Stick whips Right
+              } else {
+                  pump = -Config::LQR::PumpK * pump_scale; // Push Right -> Stick whips Left
+              }
+
+              // 3. E-Stop & Rail Safety (RailLimitM is 0.40)
+              if (x > 0.30f && pump < 0.0f) pump = 0.0f; 
+              if (x < -0.30f && pump > 0.0f) pump = 0.0f;
+
+              // 4. Soft centering
+              debug_control = pump - (20.0f * x); 
+            } else {
+              debug_control = -20.0f * x;
+            }
+
+            // Normal Stiction for Swingup
+            float stiction_sign = 0.0f;
+            if (fabsf(v) < 0.002f) {
+              if (debug_control > 5.0f) stiction_sign = 1.0f;
+              else if (debug_control < -5.0f) stiction_sign = -1.0f;
+            } else {
+              stiction_sign = (v > 0.0f) ? -1.0f : 1.0f;
+            }
+
+            pwm_output = debug_control + (Config::MotorModel::A_ff * v) + (Config::MotorModel::C_ff * stiction_sign);
+            debug_pos_error = angle_error;
+          }
+
+          else if (sysState.pen_state == STATE_BALANCE) {
+            // THE INTEGRATOR
+            x_integral += (x * Config::Hardware::DT);
+            x_integral = constrain(x_integral, -Config::LQR::IntLimit, Config::LQR::IntLimit);
+
+            // 1. Calculate individual terms
+            debug_term_theta = Config::LQR::Kth * theta;
+            debug_term_w = Config::LQR::Kw * w;
+            
+            // To move the cart towards the center, we must first lean the stick towards the center.
+            // To lean the stick towards the center, we must accelerate the cart AWAY from the center.
+            // Therefore, Kx, Kv, and IntK must push in the SAME direction as position/velocity!
+            debug_term_x = Config::LQR::Kx * x;
+            debug_term_v = Config::LQR::Kv * v;
+            debug_term_integral = Config::LQR::IntK * x_integral;
+
+            // 2. Sum for total control output
+            debug_control = debug_term_theta 
+                            + debug_term_w 
+                            + debug_term_x 
+                            + debug_term_v
+                            + debug_term_integral;
+
+            // LQR-DRIVEN STICTION
+            float stiction_sign = 0.0f;
+            if (fabsf(v) < 0.02f) {
+              if (debug_control > 5.0f) stiction_sign = 1.0f;
+              else if (debug_control < -5.0f) stiction_sign = -1.0f;
+            } else {
+              stiction_sign = (v > 0.0f) ? 1.0f : -1.0f;
+            }
+
+            pwm_output = debug_control + Config::MotorModel::A_ff * v + Config::MotorModel::C_ff * stiction_sign;
+
+            // --- SOFT RAIL LIMITS ---
+            if (x > Config::StateMachine::RailLimitM && pwm_output > 0.0f) {
+              pwm_output = 0.0f;
+            }
+            else if (x < -Config::StateMachine::RailLimitM && pwm_output < 0.0f) {
+              pwm_output = 0.0f;
+            }
+
+            debug_pos_error = angle_error;
+          }
+        }
       }
 
-      // Reset oversampling accumulators
-      sum_arm1 = 0;
-      sum_arm2 = 0;
-      gpio_set_level((gpio_num_t)PROBE_PIN_HEAVY_TICK, 0);
-    }
+      // ===============================================
+      // GLOBAL HARDWARE APPLICATION (Runs Every Tick)
+      // ===============================================
 
+      // 1. Align math with physical hardware wiring
+      pwm_output = Config::MotorModel::SIGN * pwm_output;
+
+      // 2. The "Punch" Slew Rate Limiter
+      // [REMOVED] Artificial slew limits destroy phase margin.
+
+      // 3. Command the Motor Driver
+      pwm_output = constrain(pwm_output, -255.0f, 255.0f);
+      unitM.setSpeed((int)pwm_output);
+
+      // --- E. TELEMETRY ---
+      TelemetryPacket pkt;
+      pkt.cart_pos = unitM.linear_position_m;
+      pkt.cart_vel = unitM.linear_velocity_ms;
+      pkt.arm1_angle = clean_arm1;
+      pkt.pwm_out = pwm_output;
+      pkt.mode = (sysState.current_mode == MODE_ACTIVE && sysState.pen_state == STATE_BALANCE) ? (SystemMode)99 : sysState.current_mode;
+      pkt.enc_ticks = unitM.accumulated_ticks;
+      pkt.timestamp_us = (uint32_t)esp_timer_get_time();
+      pkt.pos_error = debug_pos_error;
+      pkt.target_vel = debug_control;
+
+      // Attach the new individual terms
+      pkt.term_theta = debug_term_theta;
+      pkt.term_w = debug_term_w;
+      pkt.term_x = debug_term_x;
+      pkt.term_v = debug_term_v;
+      pkt.term_integral = debug_term_integral;
+
+      xQueueOverwrite(telemetryQueue, &pkt);
+
+      sum_arm1 = 0;
+    }
     oversample_tick = (oversample_tick + 1) % 4;
-    gpio_set_level((gpio_num_t)PROBE_PIN_ALL_TICKS, 0);
   }
 }
 
-// ---------------------------------------------------------
-// CORE 0: SERIAL COMMAND INTERFACE
-// ---------------------------------------------------------
+// ================================================================
+// CORE 0: SERIAL COMMAND & TELEMETRY TASK
+// ================================================================
 void SerialTask(void *pvParameters) {
+  TelemetryPacket rxPkt;
+  unsigned long last_print_time = 0;
+  const unsigned long TELEMETRY_INTERVAL_MS = 50;
+
   for (;;) {
+    // ── 1. PARSE SERIAL COMMANDS ───────────────────────────────
     if (Serial.available() > 0) {
       String input = Serial.readStringUntil('\n');
       input.trim();
 
       if (input.length() > 0) {
-        // Reset args to 0 before parsing
-        arg1 = arg2 = arg3 = arg4 = 0.0f;
-
+        char cmd[16];
+        float arg1 = 0, arg2 = 0, arg3 = 0, arg4 = 0;
         int parsed = sscanf(input.c_str(), "%15s %f %f %f %f", cmd, &arg1, &arg2, &arg3, &arg4);
+
         String command = String(cmd);
         command.toUpperCase();
 
-        // --- 1. SYSTEM CONTROL ---
-
+        // --- SYSTEM MODES ---
         if (command == "STOP") {
-          current_mode = MODE_IDLE;
+          sysState.current_mode = MODE_IDLE;
           unitM.setSpeed(0);
-          Serial.println(">> MODE: IDLE (Motors Stopped)");
+          Serial.println(">> IDLE");
         } else if (command == "START") {
-          current_mode = MODE_ACTIVE;
-          Serial.println(">> MODE: ACTIVE (Control Loop Running)");
+          sysState.current_mode = MODE_ACTIVE;
+          Serial.println(">> ACTIVE");
         } else if (command == "HOME") {
-          current_mode = MODE_HOMING;
-          homing_stage = 0;  // Reset to the first stage of homing
-          Serial.println(">> MODE: HOMING (Seeking Limit Switch...)");
+          sysState.current_mode = MODE_HOMING;
+          sysState.homing_stage = 0;
+          Serial.println(">> HOMING");
+        } else if (command == "CENTER") {
+          sysState.current_mode = MODE_RETURN;
+          Serial.println(">> Stopping and Centering Cart... (Will AUTO-START when done)");
+        } else if (command == "ZERO") {
+          if (sysState.current_mode == MODE_IDLE) {
+            sysState.request_zero = true;
+            Serial.println(">> Zero Requested.");
+          } else {
+            Serial.println(">> ERROR: Must be IDLE to ZERO.");
+          }
         }
 
-        // --- 2. SETPOINTS ---
-        else if (command == "SET" && parsed >= 2) {
-          target_cart_position_m = arg1;
-          Serial.print(">> TARGET POSITION UPDATED: ");
-          Serial.print(target_cart_position_m, 4);
-          Serial.println(" meters");
+        // --- CALIBRATION & TUNING ---
+        else if (command == "MOTOR" && parsed >= 3) {
+          Config::MotorModel::A_ff = arg1;
+          Config::MotorModel::C_ff = arg2;
+          Serial.printf(">> Motor model: A_ff=%.1f  C_ff=%.1f\n", Config::MotorModel::A_ff, Config::MotorModel::C_ff);
+        } else if (command == "FLIP") {
+          Config::MotorModel::SIGN = -Config::MotorModel::SIGN;
+          Serial.printf(">> Motor sign flipped to %d\n", Config::MotorModel::SIGN);
+        } else if (command == "GAINS" && parsed >= 5) {
+          Config::LQR::Kth = arg1;
+          Config::LQR::Kw = arg2;
+          Config::LQR::Kx = arg3;
+          Config::LQR::Kv = arg4;
+          Serial.printf(">> GAINS: Kth=%.1f  Kw=%.1f  Kx=%.1f  Kv=%.1f\n", Config::LQR::Kth, Config::LQR::Kw, Config::LQR::Kx, Config::LQR::Kv);
+        } else if (command == "PUMP" && parsed >= 2) {
+          Config::LQR::PumpK = arg1;
+          Serial.printf(">> Pump gain: %.1f\n", Config::LQR::PumpK);
+        } else if (command == "RAIL" && parsed >= 2) {
+          Config::StateMachine::RailLimitM = arg1;
+          Serial.printf(">> Rail limit: %.3f m\n", Config::StateMachine::RailLimitM);
+        } else if (command == "CATCH" && parsed >= 2) {
+          Config::StateMachine::MaxCatchVelDegs = arg1;
+          Serial.printf(">> Catch velocity gate: %.1f deg/s\n", Config::StateMachine::MaxCatchVelDegs);
+        } else if (command == "SWINGUP" && parsed >= 2) {
+          sysState.auto_swingup_enabled = (arg1 > 0.5f);
+          Serial.printf(">> Auto Swing-up: %s\n", sysState.auto_swingup_enabled ? "ON" : "OFF");
+        } else if (command == "ALPHA" && parsed >= 2) {
+          Config::StateMachine::AlphaVel = arg1;
+          Serial.printf(">> AlphaVel filter set to: %.3f\n", Config::StateMachine::AlphaVel);
         }
 
-        // --- 3. PID TUNING ---
-        else if (command == "PID_P" && parsed >= 4) {
-          unitM.pos_pid.kp = arg1;
-          unitM.pos_pid.ki = arg2;
-          unitM.pos_pid.kd = arg3;
-          Serial.printf(">> POS PID UPDATED: Kp=%.2f, Ki=%.2f, Kd=%.2f\n", arg1, arg2, arg3);
-        } else if (command == "PID_V" && parsed >= 4) {
-          unitM.vel_pid.kp = arg1;
-          unitM.vel_pid.ki = arg2;
-          unitM.vel_pid.kd = arg3;
-          Serial.printf(">> VEL PID UPDATED: Kp=%.2f, Ki=%.2f, Kd=%.2f\n", arg1, arg2, arg3);
+        // --- HARDWARE TESTING ---
+        else if (command == "RAW" && parsed >= 2) {
+          if (sysState.current_mode == MODE_IDLE) {
+            unitM.setSpeed((int)arg1);
+            Serial.printf(">> Raw PWM applied: %d  (send STOP to halt)\n", (int)arg1);
+          } else {
+            Serial.println(">> ERROR: Send STOP first, then RAW.");
+          }
+        } else if (command == "VELTEST" && parsed >= 3) {
+          if (sysState.current_mode == MODE_IDLE) {
+            sysState.test.target_vel = arg1;
+            sysState.test.duration_ms = (uint32_t)arg2;
+            sysState.test.trigger = true;
+            sysState.current_mode = MODE_ACTIVE;
+            Serial.printf(">> VELTEST: PWM=%.0f for %.0f ms\n", arg1, arg2);
+          } else {
+            Serial.println(">> ERROR: Send STOP first.");
+          }
+        } else if (command == "STATUS") {
+          Serial.printf(">> Motor:  A_ff=%.1f  C_ff=%.1f  sign=%d\n", Config::MotorModel::A_ff, Config::MotorModel::C_ff, Config::MotorModel::SIGN);
+          Serial.printf(">> Gains:  Kth=%.1f  Kw=%.1f  Kx=%.1f  Kv=%.1f\n", Config::LQR::Kth, Config::LQR::Kw, Config::LQR::Kx, Config::LQR::Kv);
+          Serial.printf(">> Pump=%.1f  Rail=%.3fm  Catch=%.1fdeg/s\n", Config::LQR::PumpK, Config::StateMachine::RailLimitM, Config::StateMachine::MaxCatchVelDegs);
+          Serial.printf(">> Switch (Pin %d): %s\n", Config::Pins::HOME_SWITCH, digitalRead(Config::Pins::HOME_SWITCH) ? "HIGH (Open)" : "LOW (Pressed)");
         }
 
-        // --- 4. LQR TUNING (Future Proofing) ---
-        else if (command == "LQR" && parsed >= 5) {
-          // LQR_K[0] = arg1; LQR_K[1] = arg2; etc...
-          Serial.printf(">> LQR GAINS UPDATED: K1=%.2f, K2=%.2f, K3=%.2f, K4=%.2f\n", arg1, arg2, arg3, arg4);
-        }
-
+        // --- CATCH ALL ---
         else {
-          Serial.println(">> ERROR: Unknown command or invalid arguments.");
+          Serial.println(">> Commands: STOP | START | HOME | CENTER | ZERO | STATUS | FLIP");
+          Serial.println(">> MOTOR Aff Cff | GAINS Kth Kw Kx Kv | PUMP K | RAIL m | CATCH deg/s");
         }
       }
     }
-    // Yield to FreeRTOS watchdog and WiFi stack on Core 0
-    vTaskDelay(pdMS_TO_TICKS(20));
+
+    // ── 2. TELEMETRY — peek, don't consume ─────────────────────────
+    if (sysState.test.notify_complete) {
+      sysState.test.notify_complete = false;
+      Serial.println(">> TEST COMPLETE.");
+    }
+    
+    if (xQueuePeek(telemetryQueue, &rxPkt, 0) == pdPASS) {
+      if (millis() - last_print_time >= TELEMETRY_INTERVAL_MS) {
+        last_print_time = millis();
+        Serial.printf("%lu, %d, %ld, %.4f, %.4f, %.4f, %.2f, %.0f, %.0f, %.1f, %.1f, %.1f, %.1f, %.1f\n",
+                      rxPkt.timestamp_us, rxPkt.mode, rxPkt.enc_ticks,
+                      rxPkt.cart_pos, rxPkt.cart_vel, rxPkt.arm1_angle,
+                      rxPkt.pos_error, rxPkt.target_vel, rxPkt.pwm_out,
+                      rxPkt.term_theta, rxPkt.term_w, rxPkt.term_x, rxPkt.term_v, rxPkt.term_integral);
+      }
+    }
+    vTaskDelay(pdMS_TO_TICKS(1));
   }
 }
