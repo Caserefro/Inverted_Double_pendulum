@@ -42,7 +42,7 @@ void setup() {
   encM.begin();
 
   pinMode(Config::Pins::HOME_SWITCH, INPUT_PULLDOWN);
-  attachInterrupt(digitalPinToInterrupt(Config::Pins::HOME_SWITCH), isrA, FALLING);
+  attachInterrupt(digitalPinToInterrupt(Config::Pins::HOME_SWITCH), isrA, RISING);
   
   telemetryQueue = xQueueCreate(1, sizeof(TelemetryPacket));
   
@@ -516,7 +516,7 @@ void SerialTask(void *pvParameters) {
           Serial.printf(">> Motor:  A_ff=%.1f  C_ff=%.1f  sign=%d\n", Config::MotorModel::A_ff, Config::MotorModel::C_ff, Config::MotorModel::SIGN);
           Serial.printf(">> Gains:  Kth=%.1f  Kw=%.1f  Kx=%.1f  Kv=%.1f\n", Config::LQR::Kth, Config::LQR::Kw, Config::LQR::Kx, Config::LQR::Kv);
           Serial.printf(">> Pump=%.1f  Rail=%.3fm  Catch=%.1fdeg/s\n", Config::LQR::PumpK, Config::StateMachine::RailLimitM, Config::StateMachine::MaxCatchVelDegs);
-          Serial.printf(">> Switch (Pin %d): %s\n", Config::Pins::HOME_SWITCH, digitalRead(Config::Pins::HOME_SWITCH) ? "HIGH (Open)" : "LOW (Pressed)");
+          Serial.printf(">> Switch (Pin %d): %s\n", Config::Pins::HOME_SWITCH, digitalRead(Config::Pins::HOME_SWITCH) ? "HIGH (Pressed)" : "LOW (Open)");
         }
 
         // --- CATCH ALL ---
