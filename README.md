@@ -135,6 +135,17 @@ The latest codebase revision has dramatically improved the software architecture
 
 ---
 
+## Hardware (KiCad PCBs)
+
+Custom 2-layer KiCad PCBs are included in [`hardware/`](hardware/):
+- **Controller Board (`hardware/Pendulum/`)**: ESP32-S3 SuperMini, `MT6816` / `MT6701` SPI magnetic encoders, limit switch, and IMU header ([Schematic](hardware/Pendulum/schematic.pdf) · [STEP](hardware/Pendulum/Pendulum.step)).
+- **Motor Driver Board (`hardware/Pendulum_Motor/`)**: `DRV8251A` H-bridge driver and `Mini_360` buck converter ([Schematic](hardware/Pendulum_Motor/schematic.pdf) · [STEP](hardware/Pendulum_Motor/Pendulum%20Motor.step)).
+
+![Pendulum Controller PCB](hardware/Pendulum/pcb_top.png)
+![Pendulum Motor Driver PCB](hardware/Pendulum_Motor/pcb_top.png)
+
+---
+
 ## Pinout Tables
 
 ### Communication Buses

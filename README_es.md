@@ -135,6 +135,17 @@ La última revisión del código base ha mejorado drásticamente la arquitectura
 
 ---
 
+## Hardware (PCBs en KiCad)
+
+Las PCBs personalizadas de 2 capas en KiCad están incluidas en [`hardware/`](hardware/):
+- **Tarjeta Controladora (`hardware/Pendulum/`)**: ESP32-S3 SuperMini, encoders magnéticos SPI `MT6816` / `MT6701`, interruptor de fin de carrera y cabecera para IMU ([Esquemático](hardware/Pendulum/schematic.pdf) · [STEP](hardware/Pendulum/Pendulum.step)).
+- **Tarjeta Driver de Motor (`hardware/Pendulum_Motor/`)**: Driver puente H `DRV8251A` y regulador buck `Mini_360` ([Esquemático](hardware/Pendulum_Motor/schematic.pdf) · [STEP](hardware/Pendulum_Motor/Pendulum%20Motor.step)).
+
+![Pendulum Controller PCB](hardware/Pendulum/pcb_top.png)
+![Pendulum Motor Driver PCB](hardware/Pendulum_Motor/pcb_top.png)
+
+---
+
 ## Tablas de Pines (Pinout)
 
 ### Buses de Comunicación
