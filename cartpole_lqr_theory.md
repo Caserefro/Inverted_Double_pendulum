@@ -65,9 +65,9 @@ else if (sysState.pen_state == STATE_BALANCE) {
   // Para mover el carro hacia el centro, primero debemos inclinar el palo hacia el centro.
   // Para inclinar el palo hacia el centro, debemos acelerar el carro LEJOS del centro.
   // ¡Por lo tanto, Kx, Kv e IntK deben tener un signo OPUESTO a Kth y Kw!
-  debug_term_x = -Config::LQR::Kx * x;
-  debug_term_v = -Config::LQR::Kv * v;
-  debug_term_integral = -Config::LQR::IntK * x_integral;
+  debug_term_x = Config::LQR::Kx * x;
+  debug_term_v = Config::LQR::Kv * v;
+  debug_term_integral = Config::LQR::IntK * x_integral;
 
   // 2. Sumar para obtener la salida de control total
   debug_control = debug_term_theta 

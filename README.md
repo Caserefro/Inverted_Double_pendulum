@@ -86,9 +86,9 @@ else if (sysState.pen_state == STATE_BALANCE) {
   // To move the cart towards the center, we must first lean the stick towards the center.
   // To lean the stick towards the center, we must accelerate the cart AWAY from the center.
   // Therefore, Kx, Kv, and IntK must have the OPPOSITE sign of Kth and Kw!
-  debug_term_x = -Config::LQR::Kx * x;
-  debug_term_v = -Config::LQR::Kv * v;
-  debug_term_integral = -Config::LQR::IntK * x_integral;
+  debug_term_x = Config::LQR::Kx * x;
+  debug_term_v = Config::LQR::Kv * v;
+  debug_term_integral = Config::LQR::IntK * x_integral;
 
   // 2. Sum for total control output
   debug_control = debug_term_theta 
@@ -166,7 +166,7 @@ The latest codebase revision has dramatically improved the software architecture
 |--------|----------|-------|
 | Motor Encoder A | 5 | PCNT_UNIT_0 |
 | Motor Encoder B | 6 | PCNT_UNIT_0 |
-| Home Switch | 15 | Active LOW (INPUT_PULLUP) |
+| Home Switch | 4 | Active HIGH (INPUT_PULLDOWN) |
 
 ---
 
@@ -224,7 +224,7 @@ stateDiagram-v2
     MODE_IDLE --> MODE_RETURN : CENTER Command
     
     MODE_HOMING --> MODE_IDLE : Homing Complete
-    MODE_RETURN --> MODE_IDLE : Position & Velocity near 0
+    MODE_RETURN --> MODE_ACTIVE : Position & Velocity near 0
     MODE_ACTIVE --> MODE_IDLE : STOP Command / E-STOP
 ```
 
@@ -241,14 +241,14 @@ When the system is in `MODE_ACTIVE`, this state machine manages the swing-up and
 stateDiagram-v2
     [*] --> STATE_SWINGUP
     
-    STATE_SWINGUP --> STATE_BALANCE : |Angle Error| < 15° AND |Angular Vel| < 30°/s
+    STATE_SWINGUP --> STATE_BALANCE : |Angle Error| < 15° AND |Angular Vel| < 150°/s
     STATE_BALANCE --> STATE_SWINGUP : |Angle Error| > 25°
 ```
 
 - **`STATE_SWINGUP`**: Energy pump controller engages to swing the pendulum up. An optional auto-swingup flag can toggle the energy injection algorithm vs a simple centering pull.
 - **`STATE_BALANCE`**: Full state feedback LQR + Integrator control engages to balance the pendulum and keep the cart centered. Rail limits are enforced to prevent crashing.
 
-> The threshold to catch the pendulum is 15° with angular velocity under 30°/s. It will drop back into swing-up mode if the angle exceeds 25° from vertical.
+> The threshold to catch the pendulum is 15° with angular velocity under 150°/s. It will drop back into swing-up mode if the angle exceeds 25° from vertical.
 
 ---
 
@@ -266,7 +266,8 @@ The ESP32 listens on the serial port (1,000,000 baud) for commands to change sta
 ### Calibration & Tuning
 - `MOTOR <A_ff> <C_ff>`: Updates Motor Back-EMF (`A_ff`) and Stiction (`C_ff`) compensation.
 - `FLIP`: Reverses the motor direction sign.
-- `GAINS <Kth> <Kw> <Kx> <Kv>`: Updates the LQR state-feedback gains for Pendulum Angle, Pendulum Angular Velocity, Cart Position, and Cart Velocity.
+- `GAINS <Kth> <Kw> <Kx> <Kv> [IntK]`: Updates the LQR state-feedback gains for Pendulum Angle, Pendulum Angular Velocity, Cart Position, Cart Velocity, and optional Integral gain.
+- `ALPHA <val>`: Sets the angular velocity EMA filter coefficient (0.0 to 1.0).
 - `PUMP <K>`: Updates the swing-up energy pump gain.
 - `RAIL <m>`: Updates the software rail limits in meters (e.g., `0.4`).
 - `CATCH <deg/s>`: Sets the angular velocity gate for transition to balance mode.

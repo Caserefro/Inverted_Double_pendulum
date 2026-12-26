@@ -23,9 +23,7 @@ QueueHandle_t telemetryQueue;
 char cmd[16];
 float arg1 = 0, arg2 = 0, arg3 = 0, arg4 = 0;
 
-void IRAM_ATTR isrA() {
-  sysState.flagA = true;
-}
+// Removed isrA to avoid EMI noise triggering hardware interrupts
 
 void setup() {
   Serial.begin(1000000);
@@ -42,7 +40,7 @@ void setup() {
   encM.begin();
 
   pinMode(Config::Pins::HOME_SWITCH, INPUT_PULLDOWN);
-  attachInterrupt(digitalPinToInterrupt(Config::Pins::HOME_SWITCH), isrA, RISING);
+  // attachInterrupt removed: polling with debounce in PhysicsTask instead to prevent EMI spikes
   
   telemetryQueue = xQueueCreate(1, sizeof(TelemetryPacket));
   
@@ -62,7 +60,7 @@ void PhysicsTask(void *pvParameters) {
   int64_t next_tick = esp_timer_get_time() + interval_us;
 
   uint8_t oversample_tick = 0;
-  float sum_arm1 = 0;
+  float fast_samples[4] = {0, 0, 0, 0};
 
   // --- ANGULAR VELOCITY FILTER ---
   static float filtered_arm1_vel = 0.0f;
@@ -78,10 +76,10 @@ void PhysicsTask(void *pvParameters) {
     next_tick += interval_us;
 
     // 1. FAST READ (4000 Hz)
-    sum_arm1 += angleSensor.readAngleDegrees();
+    fast_samples[oversample_tick] = angleSensor.readAngleDegrees();
 
     // 2. CONTROL TICK (1000 Hz)
-    if (oversample_tick == 0) {
+    if (oversample_tick == 3) {
       // --- D. STATE MACHINE & DIRECT PWM OUTPUT ---
       float pwm_output = 0.0f;
       float debug_control = 0.0f;
@@ -93,7 +91,18 @@ void PhysicsTask(void *pvParameters) {
       float debug_term_v = 0.0f;
       float debug_term_integral = 0.0f;
       
-      // --- A. LIMIT SWITCH E-STOP ---
+      // --- A. LIMIT SWITCH E-STOP (Polled with Debounce) ---
+      static int limit_switch_counter = 0;
+      if (digitalRead(Config::Pins::HOME_SWITCH) == HIGH) {
+        limit_switch_counter++;
+        if (limit_switch_counter > 10) { // Must be held HIGH for 10 ticks (2.5ms) to filter EMI noise
+          sysState.flagA = true;
+          limit_switch_counter = 10; // Prevent overflow
+        }
+      } else {
+        limit_switch_counter = 0;
+      }
+
       bool was_homing = false;
       if (sysState.flagA) {
         // Do NOT reset ticks or position here! That ruins calibration.
@@ -113,7 +122,20 @@ void PhysicsTask(void *pvParameters) {
       }
 
       // --- B. SENSOR PROCESSING ---
-      float raw_arm1 = sum_arm1 / 4.0f;
+      // Wrap-safe average of the 4 samples
+      float base_angle = fast_samples[0];
+      float sum_unwrapped = base_angle;
+      for(int i = 1; i < 4; i++) {
+        float d = fast_samples[i] - base_angle;
+        if(d > 180.0f) d -= 360.0f;
+        if(d < -180.0f) d += 360.0f;
+        sum_unwrapped += (base_angle + d);
+      }
+      float raw_arm1 = sum_unwrapped / 4.0f;
+      
+      // Keep raw_arm1 in [0, 360)
+      raw_arm1 = fmod(raw_arm1, 360.0f);
+      if (raw_arm1 < 0.0f) raw_arm1 += 360.0f;
 
       if (sysState.request_zero) {
         sysState.arm1_offset_deg = raw_arm1;
@@ -411,7 +433,7 @@ void PhysicsTask(void *pvParameters) {
 
       xQueueOverwrite(telemetryQueue, &pkt);
 
-      sum_arm1 = 0;
+
     }
     oversample_tick = (oversample_tick + 1) % 4;
   }
@@ -433,8 +455,8 @@ void SerialTask(void *pvParameters) {
 
       if (input.length() > 0) {
         char cmd[16];
-        float arg1 = 0, arg2 = 0, arg3 = 0, arg4 = 0;
-        int parsed = sscanf(input.c_str(), "%15s %f %f %f %f", cmd, &arg1, &arg2, &arg3, &arg4);
+        float arg1 = 0, arg2 = 0, arg3 = 0, arg4 = 0, arg5 = 0;
+        int parsed = sscanf(input.c_str(), "%15s %f %f %f %f %f", cmd, &arg1, &arg2, &arg3, &arg4, &arg5);
 
         String command = String(cmd);
         command.toUpperCase();
@@ -476,7 +498,8 @@ void SerialTask(void *pvParameters) {
           Config::LQR::Kw = arg2;
           Config::LQR::Kx = arg3;
           Config::LQR::Kv = arg4;
-          Serial.printf(">> GAINS: Kth=%.1f  Kw=%.1f  Kx=%.1f  Kv=%.1f\n", Config::LQR::Kth, Config::LQR::Kw, Config::LQR::Kx, Config::LQR::Kv);
+          if (parsed >= 6) Config::LQR::IntK = arg5;
+          Serial.printf(">> GAINS: Kth=%.1f  Kw=%.1f  Kx=%.1f  Kv=%.1f  IntK=%.1f\n", Config::LQR::Kth, Config::LQR::Kw, Config::LQR::Kx, Config::LQR::Kv, Config::LQR::IntK);
         } else if (command == "PUMP" && parsed >= 2) {
           Config::LQR::PumpK = arg1;
           Serial.printf(">> Pump gain: %.1f\n", Config::LQR::PumpK);
@@ -514,7 +537,7 @@ void SerialTask(void *pvParameters) {
           }
         } else if (command == "STATUS") {
           Serial.printf(">> Motor:  A_ff=%.1f  C_ff=%.1f  sign=%d\n", Config::MotorModel::A_ff, Config::MotorModel::C_ff, Config::MotorModel::SIGN);
-          Serial.printf(">> Gains:  Kth=%.1f  Kw=%.1f  Kx=%.1f  Kv=%.1f\n", Config::LQR::Kth, Config::LQR::Kw, Config::LQR::Kx, Config::LQR::Kv);
+          Serial.printf(">> Gains:  Kth=%.1f  Kw=%.1f  Kx=%.1f  Kv=%.1f  IntK=%.1f\n", Config::LQR::Kth, Config::LQR::Kw, Config::LQR::Kx, Config::LQR::Kv, Config::LQR::IntK);
           Serial.printf(">> Pump=%.1f  Rail=%.3fm  Catch=%.1fdeg/s\n", Config::LQR::PumpK, Config::StateMachine::RailLimitM, Config::StateMachine::MaxCatchVelDegs);
           Serial.printf(">> Switch (Pin %d): %s\n", Config::Pins::HOME_SWITCH, digitalRead(Config::Pins::HOME_SWITCH) ? "HIGH (Pressed)" : "LOW (Open)");
         }

@@ -11,9 +11,9 @@ namespace Config {
         static constexpr int I2C_SCL = 12;
 
         // SPI
-        static constexpr int SPI_MOSI = 10;
+        static constexpr int SPI_MOSI = 11;
         static constexpr int SPI_MISO = 8;
-        static constexpr int SPI_SCK  = 11;
+        static constexpr int SPI_SCK  = 10;
         static constexpr int MT6816_CS = 9;
         static constexpr int ICM45686_CS = -1;
 

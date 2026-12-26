@@ -8,7 +8,6 @@
 #include "MT6816.h"
 #include "Motor_Unit.h"
 #include "Motor_Control.h"
-#include "ICM45686.h"
 #include "MT6701_I2C.h"
 #include "MT6701.h"
 #include "PID.h"

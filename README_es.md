@@ -86,9 +86,9 @@ else if (sysState.pen_state == STATE_BALANCE) {
   // Para mover el carro hacia el centro, primero debemos inclinar el palo hacia el centro.
   // Para inclinar el palo hacia el centro, debemos acelerar el carro LEJOS del centro.
   // ¡Por lo tanto, Kx, Kv e IntK deben tener un signo OPUESTO a Kth y Kw!
-  debug_term_x = -Config::LQR::Kx * x;
-  debug_term_v = -Config::LQR::Kv * v;
-  debug_term_integral = -Config::LQR::IntK * x_integral;
+  debug_term_x = Config::LQR::Kx * x;
+  debug_term_v = Config::LQR::Kv * v;
+  debug_term_integral = Config::LQR::IntK * x_integral;
 
   // 2. Sumar para obtener la salida de control total
   debug_control = debug_term_theta 
@@ -166,7 +166,7 @@ La última revisión del código base ha mejorado drásticamente la arquitectura
 |--------|----------|-------|
 | Motor Encoder A | 5 | PCNT_UNIT_0 |
 | Motor Encoder B | 6 | PCNT_UNIT_0 |
-| Interruptor de Inicio (Home) | 15 | Activo en LOW (INPUT_PULLUP) |
+| Interruptor de Inicio (Home) | 4 | Activo en HIGH (INPUT_PULLDOWN) |
 
 ---
 
@@ -224,7 +224,7 @@ stateDiagram-v2
     MODE_IDLE --> MODE_RETURN : Comando CENTER
     
     MODE_HOMING --> MODE_IDLE : Homing Completo
-    MODE_RETURN --> MODE_IDLE : Posición y Velocidad cercanas a 0
+    MODE_RETURN --> MODE_ACTIVE : Posición y Velocidad cercanas a 0
     MODE_ACTIVE --> MODE_IDLE : Comando STOP / Parada de Emergencia (E-STOP)
 ```
 
@@ -241,14 +241,14 @@ Cuando el sistema está en `MODE_ACTIVE`, esta máquina de estados gestiona la l
 stateDiagram-v2
     [*] --> STATE_SWINGUP
     
-    STATE_SWINGUP --> STATE_BALANCE : |Error de Ángulo| < 15° Y |Vel. Angular| < 30°/s
+    STATE_SWINGUP --> STATE_BALANCE : |Error de Ángulo| < 15° Y |Vel. Angular| < 150°/s
     STATE_BALANCE --> STATE_SWINGUP : |Error de Ángulo| > 25°
 ```
 
 - **`STATE_SWINGUP` (Elevación)**: El controlador de inyección de energía se activa para elevar el péndulo. Un parámetro de elevación automática opcional puede alternar entre el algoritmo de inyección de energía y un simple arrastre hacia el centro.
 - **`STATE_BALANCE` (Equilibrio)**: Se activa el control de retroalimentación de estado completo LQR + Integrador para equilibrar el péndulo y mantener el carro centrado. Se aplican límites de riel para evitar colisiones.
 
-> El umbral para capturar el péndulo es de 15° con una velocidad angular inferior a 30°/s. Volverá al modo de elevación si el ángulo supera los 25° con respecto a la vertical.
+> El umbral para capturar el péndulo es de 15° con una velocidad angular inferior a 150°/s. Volverá al modo de elevación si el ángulo supera los 25° con respecto a la vertical.
 
 ---
 
@@ -266,7 +266,8 @@ El ESP32 escucha en el puerto serie (1.000.000 baudios) los comandos para cambia
 ### Calibración y Ajustes
 - `MOTOR <A_ff> <C_ff>`: Actualiza la compensación de la fuerza contraelectromotriz del motor (`A_ff`) y la fricción estática (`C_ff`).
 - `FLIP`: Invierte el signo de dirección del motor.
-- `GAINS <Kth> <Kw> <Kx> <Kv>`: Actualiza las ganancias de retroalimentación de estado del LQR para el Ángulo del Péndulo, la Velocidad Angular del Péndulo, la Posición del Carro y la Velocidad del Carro.
+- `GAINS <Kth> <Kw> <Kx> <Kv> [IntK]`: Actualiza las ganancias de retroalimentación de estado del LQR para el Ángulo del Péndulo, la Velocidad Angular del Péndulo, la Posición del Carro, la Velocidad del Carro y ganancia integral opcional.
+- `ALPHA <val>`: Configura el coeficiente del filtro EMA para la velocidad angular (0.0 a 1.0).
 - `PUMP <K>`: Actualiza la ganancia de inyección de energía para la fase de elevación.
 - `RAIL <m>`: Actualiza los límites del riel por software en metros (ej. `0.4`).
 - `CATCH <deg/s>`: Establece el umbral de velocidad angular para la transición al modo de equilibrio.

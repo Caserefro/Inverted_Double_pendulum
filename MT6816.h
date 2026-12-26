@@ -35,12 +35,34 @@ public:
 
   float readAngleDegrees() {
     uint16_t raw = readRawAngle();
-    return (raw * 360.0f) / 16384.0f;
+    if (raw == 0xFFFF) {
+      return _lastValidAngle; // No magnet or parity error
+    }
+    
+    float angle = (raw * 360.0f) / 16384.0f;
+    
+    // EMI SPIKE REJECTION: At 4 kHz, a pendulum physically can't move
+    // more than ~0.25 deg/tick. Any jump > 2 deg is a SPI bit-flip error.
+    if (_hasLastAngle) {
+      float delta = angle - _lastValidAngle;
+      if (delta > 180.0f) delta -= 360.0f;
+      if (delta < -180.0f) delta += 360.0f;
+      
+      if (fabsf(delta) > 2.0f) {
+        return _lastValidAngle;  // Corrupted reading, reject it
+      }
+    }
+    
+    _lastValidAngle = angle;
+    _hasLastAngle = true;
+    return angle;
   }
 
 private:
   uint8_t _csPin;
   SPIClass* _spi;
+  float _lastValidAngle = 0.0f;
+  bool _hasLastAngle = false;
   static const uint32_t SPI_FREQ = 8000000;  // Bumped to 8 MHz!
 };
 
